@@ -9,7 +9,6 @@
     <meta name="apple-mobile-web-app-title" content="糖糖秘密大厅">
     
     <script src="https://cdn.bootcdn.net/ajax/libs/mqtt/4.2.8/mqtt.min.js"></script>
-    <script src="https://download.agora.io/sdk/release/AgoraRTC_N-4.22.0.js"></script>
     
     <style>
         :root {
@@ -207,7 +206,7 @@
             <div class="status-dot"></div>
             <span>超天酱的秘密联络网</span>
         </div>
-        <span style="font-size:12px; color:var(--neon-pink);">高级硬件降噪已挂载</span>
+        <span style="font-size:12px; color:var(--neon-pink);">浏览器降噪</span>
     </div>
 
     <div class="control-panel">
@@ -218,13 +217,14 @@
         <div class="volume-slider-wrap">
             <span style="color:var(--neon-pink)">🔊 队友主音量</span>
             <input type="range" class="volume-slider" id="masterVolumeSlider" min="0" max="100" value="80" oninput="adjustMasterVolume(this.value)">
+            <button type="button" class="feat-btn" onclick="enableVoicePlayback()">启用声音</button>
         </div>
     </div>
 
     <div class="seats-grid" id="seatsGrid"></div>
 
     <div class="chat-area" id="chatArea">
-        <div class="msg-system">【广播】已升级 48kHz 电竞采样硬件算法降噪。双击麦位执行「拍一拍」震荡。</div>
+        <div class="msg-system">【广播】语音使用浏览器降噪。双击麦位执行「拍一拍」震荡。</div>
     </div>
 
     <div class="game-feature-panel">
@@ -246,11 +246,13 @@
 
 <script>
     const DEFAULT_SVG = `<svg viewBox="0 0 1024 1024"><path d="M512 512c141.4 0 256-114.6 256-256S653.4 0 512 0 256 114.6 256 256s114.6 256 256 256zM512 614.4c-243.2 0-512 121.6-512 364.8v44.8h1024v-44.8c0-243.2-268.8-364.8-512-364.8z" fill="#4a3e6d"/></svg>`;
-    const AGORA_APP_ID = "3adf636b90314ac3901887e1560c0db5"; 
     const CHANNEL_NAME = "needy_streamer_angel_999";
 
-    let mqttClient = null, agoraClient = null, localAudioTrack = null;
-    let myName = "", myCustomAvatar = "", myAgoraUid = 0, isMuted = true, currentZoomScale = 1;
+    let mqttClient = null, voiceSocket = null, voiceId = null, audioContext = null;
+    let micStream = null, micGain = null, outgoingStream = null, micAnalyser = null;
+    let myName = "", myCustomAvatar = "", isMuted = true, currentZoomScale = 1;
+    let iceServers = [];
+    const voicePeers = new Map();
     let roomUsers = {};
 
     function resizeImg(file, bound, callback) {
@@ -308,13 +310,20 @@
         const nameInput = document.getElementById('nicknameInput').value.trim();
         if(!nameInput) { alert("起一个可爱的网名吧！"); return; }
         myName = nameInput;
-        myAgoraUid = Math.floor(Math.random() * 89999) + 10000;
-
         document.getElementById('loginOverlay').style.display = 'none';
         renderBlankSeats();
 
+        try {
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextClass) throw new Error('浏览器不支持 Web Audio');
+            audioContext = new AudioContextClass();
+            audioContext.resume().catch(err => console.error('Audio context resume failed:', err));
+        } catch (err) {
+            console.error('Audio initialization failed:', err);
+            appendSystemNotice("语音初始化失败：" + err.message);
+        }
         initMqttSync();
-        initAgoraVoice();
+        initVoice();
 
         document.getElementById('msgInput').addEventListener('keypress', function(e) {
             if(e.key === 'Enter') { sendMsg(); this.blur(); }
@@ -350,79 +359,242 @@
         });
     }
 
-    function adjustMicVolume(value) { if (localAudioTrack) { localAudioTrack.setVolume(parseInt(value)); } }
+    function adjustMicVolume(value) { if (micGain) micGain.gain.value = Number(value) / 100; }
     function adjustMasterVolume(value) {
-        if (!agoraClient) return;
-        agoraClient.remoteUsers.forEach(user => { if (user.audioTrack) { user.audioTrack.setVolume(parseInt(value)); } });
+        voicePeers.forEach(peer => { if (peer.audio) peer.audio.volume = Number(value) / 100; });
     }
 
-    async function initAgoraVoice() {
+    async function enableVoicePlayback() {
+        if (!audioContext) {
+            appendSystemNotice("语音不可用，请检查浏览器和 HTTPS 配置。");
+            return;
+        }
         try {
-            agoraClient = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
-            agoraClient.on("user-published", async (user, mediaType) => {
-                await agoraClient.subscribe(user, mediaType);
-                if (mediaType === "audio") { 
-                    user.audioTrack.play(); 
-                    let sliderVol = document.getElementById('masterVolumeSlider').value;
-                    user.audioTrack.setVolume(parseInt(sliderVol));
-                }
-            });
-
-            agoraClient.enableAudioVolumeIndicator();
-            agoraClient.on("volume-indicator", volumes => {
-                volumes.forEach(vol => {
-                    const users = Object.keys(roomUsers);
-                    const targetName = users.find(name => roomUsers[name].agoraUid == vol.uid);
-                    const index = users.indexOf(targetName);
-                    if(index !== -1 && index < 8) {
-                        const seatDom = document.getElementById(`seat_${index + 1}`);
-                        if(seatDom) seatDom.classList.toggle('speaking', vol.level > 6);
-                    }
-                });
-            });
-
-            await agoraClient.join(AGORA_APP_ID, CHANNEL_NAME, null, myAgoraUid);
-            appendSystemNotice("🔊 已经连通声网商业高可靠音频流。");
-        } catch (e) { alert("声网加载失败，请确保在 HTTPS 线上链接下打开！"); }
+            await audioContext.resume();
+            await Promise.all([...voicePeers.values()].filter(peer => peer.audio).map(peer => peer.audio.play()));
+        } catch (err) {
+            console.error('Audio playback failed:', err);
+            appendSystemNotice("声音播放失败，请检查浏览器的声音权限。");
+        }
     }
+
+    function voicePresence(type) {
+        return { type, user: myName, voiceId, avatar: myCustomAvatar, isMuted };
+    }
+
+    async function initVoice() {
+        if (!audioContext || !window.RTCPeerConnection || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            appendSystemNotice("语音不可用：请使用支持 WebRTC 的浏览器并通过 HTTPS 访问。");
+            return;
+        }
+        try {
+            const response = await fetch('/voice/ice-config', { cache: 'no-store' });
+            if (!response.ok) throw new Error('无法获取自建语音服务配置');
+            const config = await response.json();
+            if (!Array.isArray(config.iceServers)) throw new Error('语音服务配置无效');
+            iceServers = config.iceServers;
+            connectVoice();
+        } catch (err) {
+            console.error('Voice initialization failed:', err);
+            appendSystemNotice("语音服务连接失败，请检查自建服务和 HTTPS 配置，正在重试。");
+            setTimeout(initVoice, 5000);
+        }
+    }
+
+    function sendVoice(message) {
+        if (voiceSocket && voiceSocket.readyState === WebSocket.OPEN) voiceSocket.send(JSON.stringify(message));
+    }
+
+    function connectVoice() {
+        const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const socket = new WebSocket(`${protocol}//${location.host}/voice`);
+        voiceSocket = socket;
+        socket.onmessage = event => {
+            try {
+                const message = JSON.parse(event.data);
+                if (message.type === 'welcome') {
+                    voiceId = message.id;
+                    publishLinePacket(voicePresence('sync_resp'));
+                    appendSystemNotice("🔊 自建语音信令已连接。");
+                    message.peers.forEach(id => {
+                        const peer = createVoicePeer(id);
+                        peer.queue = peer.queue.then(async () => {
+                            await peer.pc.setLocalDescription(await peer.pc.createOffer());
+                            sendVoice({ type: 'offer', to: id, data: peer.pc.localDescription });
+                        }).catch(err => voicePeerError(id, err));
+                    });
+                } else if (message.type === 'peer-left') {
+                    closeVoicePeer(message.id);
+                } else if (['offer', 'answer', 'candidate'].includes(message.type)) {
+                    const peer = voicePeers.get(message.from) || createVoicePeer(message.from);
+                    peer.queue = peer.queue.then(() => handleVoiceSignal(message.from, peer, message))
+                        .catch(err => voicePeerError(message.from, err));
+                }
+            } catch (err) {
+                console.error('Invalid voice signal:', err);
+                appendSystemNotice("收到无效的语音信令。");
+            }
+        };
+        socket.onerror = err => console.error('Voice signaling error:', err);
+        socket.onclose = () => {
+            if (voiceSocket !== socket) return;
+            voiceId = null;
+            for (const id of voicePeers.keys()) closeVoicePeer(id);
+            publishLinePacket(voicePresence('sync_resp'));
+            appendSystemNotice("语音信令已断开，正在重新连接。");
+            setTimeout(connectVoice, 3000);
+        };
+    }
+
+    function createVoicePeer(id) {
+        const pc = new RTCPeerConnection({ iceServers });
+        const transceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+        const peer = { pc, transceiver, queue: Promise.resolve(), candidates: [], audio: null, analyser: null };
+        voicePeers.set(id, peer);
+        if (outgoingStream) {
+            transceiver.sender.replaceTrack(outgoingStream.getAudioTracks()[0])
+                .catch(err => voicePeerError(id, err));
+        }
+        pc.onicecandidate = event => {
+            if (event.candidate) sendVoice({ type: 'candidate', to: id, data: event.candidate });
+        };
+        pc.ontrack = event => {
+            if (peer.audio) peer.audio.remove();
+            const stream = event.streams[0] || new MediaStream([event.track]);
+            const audio = document.createElement('audio');
+            audio.autoplay = true;
+            audio.playsInline = true;
+            audio.volume = Number(document.getElementById('masterVolumeSlider').value) / 100;
+            audio.srcObject = stream;
+            document.body.appendChild(audio);
+            peer.audio = audio;
+            peer.source = audioContext.createMediaStreamSource(stream);
+            peer.analyser = audioContext.createAnalyser();
+            peer.source.connect(peer.analyser);
+            audio.play().catch(err => {
+                console.error('Audio playback failed:', err);
+                appendSystemNotice("浏览器阻止了声音播放，请点击「启用声音」后重试。");
+            });
+        };
+        pc.onconnectionstatechange = () => {
+            if (pc.connectionState === 'failed') {
+                appendSystemNotice("一位用户的语音连接失败；可能需要配置自建 TURN 中继。");
+            }
+        };
+        return peer;
+    }
+
+    async function handleVoiceSignal(id, peer, message) {
+        if (message.type === 'candidate') {
+            if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(message.data);
+            else peer.candidates.push(message.data);
+            return;
+        }
+        await peer.pc.setRemoteDescription(message.data);
+        for (const candidate of peer.candidates) await peer.pc.addIceCandidate(candidate);
+        peer.candidates = [];
+        if (message.type === 'offer') {
+            await peer.pc.setLocalDescription(await peer.pc.createAnswer());
+            sendVoice({ type: 'answer', to: id, data: peer.pc.localDescription });
+        }
+    }
+
+    function voicePeerError(id, err) {
+        console.error('Voice connection error for peer', id, err);
+        appendSystemNotice("语音连接出错，请检查网络或刷新页面重试。");
+    }
+
+    function closeVoicePeer(id) {
+        const peer = voicePeers.get(id);
+        if (!peer) return;
+        peer.pc.close();
+        if (peer.source) peer.source.disconnect();
+        if (peer.audio) { peer.audio.srcObject = null; peer.audio.remove(); }
+        voicePeers.delete(id);
+    }
+
+    function updateSpeakingIndicators() {
+        Object.keys(roomUsers).slice(0, 8).forEach((name, index) => {
+            const user = roomUsers[name];
+            const peer = voicePeers.get(user.voiceId);
+            const analyser = user.voiceId === voiceId ? micAnalyser : peer && peer.analyser;
+            let speaking = false;
+            if (analyser && !user.isMuted) {
+                const samples = new Uint8Array(analyser.fftSize);
+                analyser.getByteTimeDomainData(samples);
+                speaking = samples.some(sample => Math.abs(sample - 128) > 8);
+            }
+            const seat = document.getElementById('seat_' + (index + 1));
+            if (seat) seat.classList.toggle('speaking', speaking);
+        });
+    }
+    setInterval(updateSpeakingIndicators, 200);
 
     async function toggleMic() {
-        if(!agoraClient) return;
-        isMuted = !isMuted;
         const btn = document.getElementById('micBtn');
+        if (!voiceSocket || voiceSocket.readyState !== WebSocket.OPEN || !voiceId) {
+            alert("语音服务尚未连接，请检查服务状态。");
+            return;
+        }
+        if (btn.dataset.busy) return;
+        btn.dataset.busy = '1';
         try {
-            if(!localAudioTrack) {
-                localAudioTrack = await AgoraRTC.createMicrophoneAudioTrack({ 
-                    AEC: true, ANS: true, AGC: true, audioSampleRate: 48000, optimizationMode: "detail" 
+            await audioContext.resume();
+            if (isMuted && !micStream) {
+                micStream = await navigator.mediaDevices.getUserMedia({
+                    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
                 });
-                await agoraClient.publish([localAudioTrack]);
+                const source = audioContext.createMediaStreamSource(micStream);
+                micGain = audioContext.createGain();
+                micAnalyser = audioContext.createAnalyser();
+                const destination = audioContext.createMediaStreamDestination();
+                source.connect(micGain);
+                micGain.connect(micAnalyser);
+                micGain.connect(destination);
+                outgoingStream = destination.stream;
+                adjustMicVolume(document.getElementById('micVolumeSlider').value);
+                const track = outgoingStream.getAudioTracks()[0];
+                await Promise.all([...voicePeers.values()].map(peer => peer.transceiver.sender.replaceTrack(track)));
             }
-            await localAudioTrack.setEnabled(!isMuted);
-            if(!isMuted) { localAudioTrack.setVolume(parseInt(document.getElementById('micVolumeSlider').value)); }
+            isMuted = !isMuted;
+            micStream.getAudioTracks().forEach(track => { track.enabled = !isMuted; });
+            outgoingStream.getAudioTracks().forEach(track => { track.enabled = !isMuted; });
             btn.innerText = isMuted ? "🔇" : "🎤";
             btn.classList.toggle('active', !isMuted);
             appendSystemNotice(isMuted ? "你已闭麦下麦" : "【降噪已启用】连麦说话中！");
             publishLinePacket({ type: 'mic', user: myName, isMuted: isMuted });
-        } catch (err) { isMuted = true; alert("麦克风权限被设备拦截！"); }
+        } catch (err) {
+            console.error('Microphone error:', err);
+            if (micStream) micStream.getTracks().forEach(track => track.stop());
+            if (outgoingStream) outgoingStream.getTracks().forEach(track => track.stop());
+            micStream = outgoingStream = micGain = micAnalyser = null;
+            isMuted = true;
+            btn.innerText = "🔇";
+            btn.classList.remove('active');
+            publishLinePacket({ type: 'mic', user: myName, isMuted: true });
+            alert("麦克风启动失败，请检查权限和设备后重试。");
+        } finally { delete btn.dataset.busy; }
     }
 
     function initMqttSync() {
         const brokerUrl = 'wss://broker.emqx.io:8084/mqtt'; 
         mqttClient = mqtt.connect(brokerUrl, { connectTimeout: 5000, clientId: 'angel_' + Math.random().toString(16).substr(2, 7) });
         mqttClient.on('connect', () => {
-            mqttClient.subscribe(CHANNEL_NAME);
-            publishLinePacket({ type: 'join', user: myName, agoraUid: myAgoraUid, avatar: myCustomAvatar, isMuted: isMuted });
+            mqttClient.subscribe(CHANNEL_NAME, err => {
+                if (err) { console.error('Chat subscription failed:', err); appendSystemNotice("聊天室订阅失败，请刷新页面重试。"); return; }
+                publishLinePacket(voicePresence('join'));
+            });
         });
         mqttClient.on('message', (topic, packet) => {
             try {
                 const data = JSON.parse(packet.toString());
                 if (data.type === 'join') {
-                    roomUsers[data.user] = { agoraUid: data.agoraUid, avatar: data.avatar, isMuted: data.isMuted };
+                    roomUsers[data.user] = { voiceId: data.voiceId, avatar: data.avatar, isMuted: data.isMuted };
                     refreshSeats();
                     appendSystemNotice(`【群通知】${data.user} 降临大厅`);
-                    if(data.user !== myName) { publishLinePacket({ type: 'sync_resp', user: myName, agoraUid: myAgoraUid, avatar: myCustomAvatar, isMuted: isMuted }); }
+                    if(data.user !== myName) { publishLinePacket(voicePresence('sync_resp')); }
                 } 
-                else if (data.type === 'sync_resp') { roomUsers[data.user] = { agoraUid: data.agoraUid, avatar: data.avatar, isMuted: data.isMuted }; refreshSeats(); }
+                else if (data.type === 'sync_resp') { roomUsers[data.user] = { voiceId: data.voiceId, avatar: data.avatar, isMuted: data.isMuted }; refreshSeats(); }
                 else if (data.type === 'chat') { appendChatBubble(data.sender, data.avatar, data.payload, false); }
                 else if (data.type === 'img') { appendChatBubble(data.sender, data.avatar, data.payload, true); }
                 else if (data.type === 'mic') { if(roomUsers[data.user]) roomUsers[data.user].isMuted = data.isMuted; refreshSeats(); }
@@ -433,7 +605,7 @@
                 else if (data.type === 'sc') { appendSuperChatMsg(data.sender, data.amount); }
                 else if (data.type === 'meds') { triggerMedsGlitchOverlay(data.sender); }
                 else if (data.type === 'leave') { delete roomUsers[data.user]; refreshSeats(); }
-            } catch (e) {}
+            } catch (e) { console.error('Chat message handling failed:', e); }
         });
     }
 
