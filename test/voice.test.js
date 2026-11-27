@@ -27,7 +27,7 @@ function browserContext() {
         },
         navigator: { mediaDevices: { getUserMedia: async () => ({ getAudioTracks: () => [track], getTracks: () => [track] }) } },
         RTCPeerConnection: class {
-            constructor() { this.remoteDescription = null; this.added = []; }
+            constructor(config) { this.config = config; this.remoteDescription = null; this.added = []; }
             addTransceiver() { return { sender: { replaceTrack: async track => { this.track = track; } } }; }
             async setRemoteDescription(description) { this.remoteDescription = description; }
             async addIceCandidate(candidate) { this.added.push(candidate); }
@@ -50,6 +50,25 @@ function browserContext() {
     vm.runInContext('audioContext = audioMock; voiceId = "11111111111111111111111111111111"; voiceReady = true; mqttClient = { connected: true, publish() {} };', context);
     return { context, elements, track, outputTrack };
 }
+
+test('voice peers use the public STUN server for network discovery', () => {
+    const { context } = browserContext();
+    const peer = context.createVoicePeer('peer');
+    assert.equal(peer.pc.config.iceServers[0].urls, 'stun:stun.cloudflare.com:3478');
+});
+
+test('playback starts within the user gesture before audio context resume resolves', async () => {
+    const { context } = browserContext();
+    let resume;
+    context.audioMock.resume = () => new Promise(resolve => { resume = resolve; });
+    const peer = context.createVoicePeer('peer');
+    let played = false;
+    peer.audio = { play() { played = true; return Promise.resolve(); } };
+    const result = context.enableVoicePlayback();
+    assert.equal(played, true);
+    resume();
+    await result;
+});
 
 test('discovery sends one targeted offer and exchanges an answer over MQTT', async () => {
     const first = browserContext().context;

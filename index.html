@@ -247,6 +247,7 @@
 <script>
     const DEFAULT_SVG = `<svg viewBox="0 0 1024 1024"><path d="M512 512c141.4 0 256-114.6 256-256S653.4 0 512 0 256 114.6 256 256s114.6 256 256 256zM512 614.4c-243.2 0-512 121.6-512 364.8v44.8h1024v-44.8c0-243.2-268.8-364.8-512-364.8z" fill="#4a3e6d"/></svg>`;
     const CHANNEL_NAME = "needy_streamer_angel_999";
+    const ICE_SERVERS = [{ urls: 'stun:stun.cloudflare.com:3478' }];
 
     let mqttClient = null, voiceId = null, audioContext = null, voiceReady = false;
     let micStream = null, micGain = null, outgoingStream = null, micAnalyser = null;
@@ -369,8 +370,9 @@
             return;
         }
         try {
-            await audioContext.resume();
-            await Promise.all([...voicePeers.values()].filter(peer => peer.audio).map(peer => peer.audio.play()));
+            const resume = audioContext.resume();
+            const playback = [...voicePeers.values()].filter(peer => peer.audio).map(peer => peer.audio.play());
+            await Promise.all([resume, ...playback]);
         } catch (err) {
             console.error('Audio playback failed:', err);
             appendSystemNotice("声音播放失败，请检查浏览器的声音权限。");
@@ -420,7 +422,7 @@
     }
 
     function createVoicePeer(id) {
-        const pc = new RTCPeerConnection({ iceServers: [] });
+        const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
         const transceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
         const peer = { pc, transceiver, queue: Promise.resolve(), candidates: [], audio: null, analyser: null };
         voicePeers.set(id, peer);
@@ -451,7 +453,7 @@
         };
         pc.onconnectionstatechange = () => {
             if (pc.connectionState === 'failed') {
-                appendSystemNotice("一位用户的语音连接失败；可能需要配置自建 TURN 中继。");
+                appendSystemNotice("语音连接失败：请检查网络或尝试同一 Wi-Fi；部分网络需要 TURN 中继。");
             }
         };
         return peer;
