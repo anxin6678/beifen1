@@ -4,56 +4,6 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const { once } = require('node:events');
-const { WebSocket } = require('ws');
-const { createServer } = require('../server');
-
-function messageQueue(socket) {
-    const messages = [];
-    const waiters = [];
-    socket.on('message', raw => {
-        const message = JSON.parse(raw.toString());
-        const waiter = waiters.shift();
-        if (waiter) waiter(message);
-        else messages.push(message);
-    });
-    return () => messages.length ? Promise.resolve(messages.shift()) : new Promise(resolve => waiters.push(resolve));
-}
-
-test('self-hosted signaling discovers peers, relays only to the target, and announces departure', async t => {
-    const server = createServer([{ urls: 'stun:example.invalid:3478' }]);
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    t.after(() => server.close());
-    const address = `127.0.0.1:${server.address().port}`;
-    const config = await fetch(`http://${address}/voice/ice-config`).then(res => res.json());
-    assert.deepEqual(config.iceServers, [{ urls: 'stun:example.invalid:3478' }]);
-    assert.equal((await fetch(`http://${address}/`)).status, 200);
-    assert.equal((await fetch(`http://${address}/package.json`)).status, 404);
-
-    const first = new WebSocket(`ws://${address}/voice`);
-    const nextFirst = messageQueue(first);
-    t.after(() => first.terminate());
-    const firstWelcome = await nextFirst();
-    assert.equal(firstWelcome.type, 'welcome');
-    assert.deepEqual(firstWelcome.peers, []);
-
-    const second = new WebSocket(`ws://${address}/voice`);
-    const nextSecond = messageQueue(second);
-    t.after(() => second.terminate());
-    const secondWelcome = await nextSecond();
-    assert.deepEqual(secondWelcome.peers, [firstWelcome.id]);
-    assert.deepEqual(await nextFirst(), { type: 'peer-joined', id: secondWelcome.id });
-    second.send(JSON.stringify({ type: 'offer', to: firstWelcome.id, from: 'spoofed', data: { sdp: 'test' } }));
-    assert.deepEqual(await nextFirst(), {
-        type: 'offer', from: secondWelcome.id, data: { sdp: 'test' }
-    });
-    second.close();
-    assert.deepEqual(await nextFirst(), { type: 'peer-left', id: secondWelcome.id });
-    first.close();
-    await once(first, 'close');
-});
-
 function browserContext() {
     const html = fs.readFileSync(require.resolve('../index.html'), 'utf8');
     const script = html.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
@@ -76,12 +26,12 @@ function browserContext() {
             body: { appendChild() {} }
         },
         navigator: { mediaDevices: { getUserMedia: async () => ({ getAudioTracks: () => [track], getTracks: () => [track] }) } },
-        WebSocket: { OPEN: 1 },
         RTCPeerConnection: class {
             constructor() { this.remoteDescription = null; this.added = []; }
             addTransceiver() { return { sender: { replaceTrack: async track => { this.track = track; } } }; }
             async setRemoteDescription(description) { this.remoteDescription = description; }
             async addIceCandidate(candidate) { this.added.push(candidate); }
+            async createOffer() { return { type: 'offer', sdp: 'offer' }; }
             async createAnswer() { return { type: 'answer', sdp: 'answer' }; }
             async setLocalDescription(description) { this.localDescription = description; }
             close() {}
@@ -97,9 +47,87 @@ function browserContext() {
         createAnalyser: node,
         createMediaStreamDestination: () => ({ stream: { getAudioTracks: () => [outputTrack], getTracks: () => [outputTrack] } })
     };
-    vm.runInContext('audioContext = audioMock; voiceId = "self"; voiceSocket = { readyState: 1, send() {} };', context);
+    vm.runInContext('audioContext = audioMock; voiceId = "11111111111111111111111111111111"; voiceReady = true; mqttClient = { connected: true, publish() {} };', context);
     return { context, elements, track, outputTrack };
 }
+
+test('discovery sends one targeted offer and exchanges an answer over MQTT', async () => {
+    const first = browserContext().context;
+    const second = browserContext().context;
+    const firstId = '11111111111111111111111111111111';
+    const secondId = '22222222222222222222222222222222';
+    const sent = [];
+    first.publishMock = (topic, body) => {
+        sent.push({ topic, data: JSON.parse(body) });
+        second.receiveVoiceSignal(JSON.parse(body));
+    };
+    second.publishMock = (topic, body) => {
+        sent.push({ topic, data: JSON.parse(body) });
+        first.receiveVoiceSignal(JSON.parse(body));
+    };
+    vm.runInContext('mqttClient.publish = publishMock', first);
+    vm.runInContext(`voiceId = "${secondId}"; mqttClient.publish = publishMock`, second);
+    first.discoverVoicePeer(secondId);
+    first.discoverVoicePeer(secondId);
+    second.discoverVoicePeer(firstId);
+    await vm.runInContext(`voicePeers.get("${secondId}").queue`, first);
+    await vm.runInContext(`voicePeers.get("${firstId}").queue`, second);
+    await vm.runInContext(`voicePeers.get("${secondId}").queue`, first);
+    assert.deepEqual(sent.map(message => message.data.type), ['offer', 'answer']);
+    assert.equal(sent[0].topic, `needy_streamer_angel_999/voice/${secondId}`);
+    assert.equal(sent[1].topic, `needy_streamer_angel_999/voice/${firstId}`);
+    assert.equal(vm.runInContext(`voicePeers.get("${secondId}").pc.remoteDescription.type`, first), 'answer');
+});
+
+test('MQTT joins discover peers and reconnect rebuilds voice connections', async () => {
+    const first = browserContext().context;
+    const second = browserContext().context;
+    const firstId = '11111111111111111111111111111111';
+    const secondId = '22222222222222222222222222222222';
+    const clients = [];
+    function connect() {
+        const client = {
+            connected: false, handlers: {}, topics: [],
+            on(event, handler) { this.handlers[event] = handler; },
+            subscribe(topics, callback) {
+                this.topics = topics;
+                callback(null, topics.map(topic => ({ topic, qos: 0 })));
+            },
+            publish(topic, body) {
+                for (const recipient of clients) {
+                    if (recipient.connected && recipient.topics.includes(topic)) {
+                        recipient.handlers.message(topic, Buffer.from(body));
+                    }
+                }
+            }
+        };
+        clients.push(client);
+        return client;
+    }
+    for (const [context, id, name] of [[first, firstId, 'first'], [second, secondId, 'second']]) {
+        context.mqtt = { connect };
+        vm.runInContext(`voiceId = "${id}"; myName = "${name}"; refreshSeats = () => {}; appendSystemNotice = () => {};`, context);
+        context.initMqttSync();
+    }
+    clients[0].connected = true;
+    clients[0].handlers.connect();
+    clients[1].connected = true;
+    clients[1].handlers.connect();
+    await vm.runInContext(`voicePeers.get("${secondId}").queue`, first);
+    await vm.runInContext(`voicePeers.get("${firstId}").queue`, second);
+    await vm.runInContext(`voicePeers.get("${secondId}").queue`, first);
+    assert.equal(vm.runInContext(`voicePeers.get("${secondId}").pc.remoteDescription.type`, first), 'answer');
+    clients[0].connected = false;
+    clients[0].handlers.close();
+    clients[1].handlers.message('needy_streamer_angel_999', Buffer.from(JSON.stringify({ type: 'leave', user: 'first', voiceId: firstId })));
+    assert.equal(vm.runInContext('voicePeers.size', first), 0);
+    assert.equal(vm.runInContext('voicePeers.size', second), 0);
+    clients[0].connected = true;
+    clients[0].handlers.connect();
+    await vm.runInContext(`voicePeers.get("${secondId}").queue`, first);
+    await vm.runInContext(`voicePeers.get("${firstId}").queue`, second);
+    assert.equal(vm.runInContext(`voicePeers.get("${firstId}").pc.remoteDescription.type`, second), 'offer');
+});
 
 test('WebRTC buffers early candidates and answers offers', async () => {
     const { context } = browserContext();
